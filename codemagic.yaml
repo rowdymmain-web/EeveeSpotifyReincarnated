@@ -2,7 +2,8 @@
 #
 # The same two pipelines as the GitHub Actions workflows in .github/workflows:
 #   - build-deb: builds a .deb package (rootless, RootHide or rootful) and checks its contents
-#   - build-ipa: injects the tweak into a decrypted Spotify IPA and checks that it is safe to sideload
+#   - build-ipa: injects EeveeSpotify (its .deb from GitHub, or the one given as tweak_url) into a decrypted
+#     Spotify IPA and checks that it is safe to sideload
 #
 # Start a build from the Codemagic UI; the workflow inputs are asked for when the build starts.
 
@@ -185,7 +186,11 @@ workflows:
     max_build_duration: 120
     inputs:
       ipa_url:
-        description: Direct download URL of a decrypted Spotify IPA (must be a file link, not a webpage). Leave empty to build only the .deb.
+        description: Direct download URL of a decrypted Spotify IPA (must be a file link, not a webpage). Leave empty to skip the IPA build.
+        type: string
+        default: ""
+      tweak_url:
+        description: Direct link to an EeveeSpotify .deb. Leave empty to take the latest release of whoeevee/EeveeSpotifyReborn.
         type: string
         default: ""
     environment:
@@ -207,7 +212,7 @@ workflows:
           echo "IPA_URL=$IPA_URL" >> "$CM_ENV"
           if [ -z "$IPA_URL" ]; then
             echo "ipa_url is empty: enter the link to a decrypted Spotify IPA when starting the build, or set IPA_URL in the Codemagic app environment variables."
-            echo "Skipping the IPA steps; only the rootless .deb will be built."
+            echo "Skipping the IPA steps; the EeveeSpotify .deb is still downloaded."
             exit 0
           fi
           # -q: the normal output shows the final address after a redirect.
@@ -239,32 +244,26 @@ workflows:
           git clone --recursive https://github.com/theos/theos.git "$CM_BUILD_DIR/theos"
           echo "THEOS=$CM_BUILD_DIR/theos" >> "$CM_ENV"
 
-      - name: Install Metal toolchain (karaoke shader compiler)
+      - name: Download EeveeSpotify tweak from GitHub
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
-          xcodebuild -downloadComponent MetalToolchain
-
-      - name: Build EeveeSwiftProtobuf.framework from source
-        script: |
-          #!/usr/bin/env bash
-          set -eo pipefail
-          chmod +x Tools/SwiftProtobufBuild/build-eeveeswiftprotobuf.sh
-          Tools/SwiftProtobufBuild/build-eeveeswiftprotobuf.sh
-
-      - name: Build .deb (rootless)
-        script: |
-          #!/usr/bin/env bash
-          set -eo pipefail
-          THEOS_PACKAGE_SCHEME=rootless make package FINALPACKAGE=1
-          DEB_PATH=$(find packages -name "com.eevee.spotify_*.deb" | head -1)
-          [ -n "$DEB_PATH" ] || { echo "deb not produced" >&2; exit 1; }
-          dpkg-deb -R "$DEB_PATH" "$CI_TMP/deb-verify"
-          find "$CI_TMP/deb-verify" -name 'KaraokeBackgroundShader.metallib' | grep -q . \
-            || { echo "KaraokeBackgroundShader.metallib missing from the deb" >&2; exit 1; }
-          python3 Tools/check-deb.py "$DEB_PATH"
-          echo "DEB_PATH=$DEB_PATH"   >> "$CM_ENV"
-          echo "DEB_NAME=$(basename "$DEB_PATH")" >> "$CM_ENV"
+          TWEAK_REPO="whoeevee/EeveeSpotifyReborn"
+          TWEAK_URL='${{ inputs.tweak_url }}'
+          if [ -z "$TWEAK_URL" ]; then
+            TWEAK_URL=$(curl -fsSL "https://api.github.com/repos/${TWEAK_REPO}/releases/latest" \
+              | python3 -c 'import json,sys; r=json.load(sys.stdin); print(next(a["browser_download_url"] for a in r["assets"] if a["name"].startswith("com.eevee.spotify_") and a["name"].endswith("_iphoneos-arm64.deb")))')
+            echo "No tweak_url given: using the latest ${TWEAK_REPO} release"
+          fi
+          echo "Tweak: $TWEAK_URL"
+          [ -n "$TWEAK_URL" ] || { echo "Could not find an EeveeSpotify .deb link" >&2; exit 1; }
+          wget -q "$TWEAK_URL" -O "$CM_BUILD_DIR/eeveespotify.deb" \
+              || { echo "Could not download the EeveeSpotify .deb. Check that the link still works." >&2; exit 1; }
+          file_type=$(file --mime-type -b "$CM_BUILD_DIR/eeveespotify.deb")
+          if [[ "$file_type" != "application/vnd.debian.binary-package" ]]; then
+            echo "Not a valid .deb: $file_type" >&2; exit 1
+          fi
+          echo "TWEAK_DEB=$CM_BUILD_DIR/eeveespotify.deb" >> "$CM_ENV"
 
       - name: Build zxPluginsInject.dylib
         script: |
@@ -279,14 +278,29 @@ workflows:
           set -eo pipefail
           if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           mkdir -p Outputs/IPAS
-          DEB_EXTRACT="$CI_TMP/deb-extract"; mkdir -p "$DEB_EXTRACT"
-          dpkg-deb -R "$DEB_PATH" "$DEB_EXTRACT"
+          DEB_EXTRACT="$CI_TMP/deb-extract"; rm -rf "$DEB_EXTRACT"; mkdir -p "$DEB_EXTRACT"
+          dpkg-deb -R "$TWEAK_DEB" "$DEB_EXTRACT"
           DYLIB_SRC=$(find "$DEB_EXTRACT" -name 'EeveeSpotify.dylib' | head -1)
+          [ -n "$DYLIB_SRC" ] || { echo "EeveeSpotify.dylib missing from the .deb" >&2; exit 1; }
           BUNDLE_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSpotify.bundle' | head -1)
-          FRAMEWORK_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSwiftProtobuf.framework' | head -1)
+          # Pixie (native downloads) exists only in the EeveeSpotifyReincarnated tweak, not in the Reborn one.
+          if LC_ALL=C grep -aq EeveePixieUpdateArtistDownloads "$DYLIB_SRC"; then
+            echo "TWEAK_HAS_PIXIE=1" >> "$CM_ENV"
+          else
+            echo "TWEAK_HAS_PIXIE=0" >> "$CM_ENV"
+          fi
+          FRAMEWORK_SRC=$(find "$DEB_EXTRACT" -type d -name '*.framework' | head -1)
+          if [ -z "$FRAMEWORK_SRC" ]; then
+            # The Reborn .deb links against SwiftProtobuf.framework, which ships as its own package.
+            PROTODEB="$CI_TMP/org.swift.protobuf.swiftprotobuf.deb"
+            wget -q "https://github.com/whoeevee/swift-protobuf/releases/download/${SWIFTPROTOBUF_VERSION}/org.swift.protobuf.swiftprotobuf_${SWIFTPROTOBUF_VERSION}_iphoneos-arm.deb" \
+                -O "$PROTODEB" || { echo "Could not download the SwiftProtobuf .deb" >&2; exit 1; }
+            dpkg-deb -R "$PROTODEB" "$DEB_EXTRACT"
+            FRAMEWORK_SRC=$(find "$DEB_EXTRACT" -type d -name 'SwiftProtobuf.framework' | head -1)
+          fi
           SPOT_VERSION=$(unzip -p "$CM_BUILD_DIR/spotify.ipa" 'Payload/Spotify.app/Info.plist' \
               | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || echo "unknown")
-          EEVEE_VERSION=$(grep -E '^Version:' control | awk '{print $2}')
+          EEVEE_VERSION=$(dpkg-deb -f "$TWEAK_DEB" Version 2>/dev/null || echo "unknown")
           OUT="Outputs/IPAS/EeveeSpotify-${EEVEE_VERSION}-${SPOT_VERSION}.ipa"
           INJECT=("$DYLIB_SRC")
           [ -n "$FRAMEWORK_SRC" ] && INJECT+=("$FRAMEWORK_SRC")
@@ -309,6 +323,10 @@ workflows:
           #!/usr/bin/env bash
           set -eo pipefail
           if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
+          if [ "${TWEAK_HAS_PIXIE:-0}" != "1" ]; then
+            echo "This EeveeSpotify .deb has no Pixie download support - keeping the IPA as is"
+            exit 0
+          fi
           SPOT_VERSION=$(unzip -p "$OUT_IPA" 'Payload/Spotify.app/Info.plist' \
               | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || echo "unknown")
           TARGET_PROFILE="NativeDownloads/targets/spotify-$SPOT_VERSION.json"
@@ -403,4 +421,4 @@ workflows:
           python3 Tools/check-ipa-altsafe.py "$OUT_IPA"
     artifacts:
       - Outputs/IPAS/*.ipa
-      - packages/com.eevee.spotify_*.deb
+      - eeveespotify.deb
