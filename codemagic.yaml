@@ -1,0 +1,388 @@
+# Codemagic CI for EeveeSpotifyReincarnated.
+#
+# The same two pipelines as the GitHub Actions workflows in .github/workflows:
+#   - build-deb: builds a .deb package (rootless, RootHide or rootful) and checks its contents
+#   - build-ipa: injects the tweak into a decrypted Spotify IPA and checks that it is safe to sideload
+#
+# Start a build from the Codemagic UI; the workflow inputs are asked for when the build starts.
+
+workflows:
+  build-deb:
+    name: Build .deb
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    inputs:
+      scheme:
+        description: Package scheme — rootless (Dopamine, palera1n rootless), roothide (RootHide) or rootful (older jailbreaks)
+        type: choice
+        options:
+          - rootless
+          - roothide
+          - rootful
+        default: rootless
+    environment:
+      xcode: 26.3
+      vars:
+        SWIFTPROTOBUF_VERSION: "1.29.0"
+    scripts:
+      - name: Install build tools
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          brew install make dpkg ldid
+          echo "PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> "$CM_ENV"
+          # Supplies the Orion.framework binary that the deb bundles (cyan ships the build the IPA uses).
+          python3 -m pip install --upgrade --break-system-packages \
+              git+https://github.com/asdfzxcvbn/pyzule-rw.git
+
+      - name: Clone Theos
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          THEOS_REPO=theos/theos
+          if [ "${{ inputs.scheme }}" = "roothide" ]; then
+            THEOS_REPO=roothide/theos
+          fi
+          git clone --recursive "https://github.com/${THEOS_REPO}.git" "$CM_BUILD_DIR/theos"
+          echo "THEOS=$CM_BUILD_DIR/theos" >> "$CM_ENV"
+
+      - name: Install Metal toolchain (karaoke shader compiler)
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build EeveeSwiftProtobuf.framework
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          SCHEME="${{ inputs.scheme }}"
+          if [ "$SCHEME" = "rootful" ]; then SCHEME=""; fi
+          THEOS_PACKAGE_SCHEME="$SCHEME" make build-eeveeswiftprotobuf
+
+      - name: Run tests
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          OUT_DIR="${TMPDIR:-/tmp}"
+          swiftc \
+            Sources/EeveeSpotify/Premium/Helpers/BrowsitaSectionStripper.swift \
+            Tests/BrowsitaSectionStripper/main.swift \
+            -o "$OUT_DIR/browsita-section-stripper-tests"
+          "$OUT_DIR/browsita-section-stripper-tests"
+          swiftc \
+            Sources/EeveeSpotify/Shared/Models/Extensions/URL+Extension.swift \
+            Tests/URLAdClassification/main.swift \
+            -o "$OUT_DIR/url-ad-classification-tests"
+          "$OUT_DIR/url-ad-classification-tests"
+          swiftc \
+            Sources/EeveeSpotify/Premium/Helpers/ServerSidedFeaturePolicy.swift \
+            Tests/ServerSidedFeaturePolicy/main.swift \
+            -o "$OUT_DIR/server-sided-feature-policy-tests"
+          "$OUT_DIR/server-sided-feature-policy-tests"
+          swiftc \
+            Sources/EeveeSpotify/Premium/Helpers/BundledConfigurationPolicy.swift \
+            Tests/BundledConfigurationPolicy/main.swift \
+            -o "$OUT_DIR/bundled-configuration-policy-tests"
+          "$OUT_DIR/bundled-configuration-policy-tests"
+          swiftc \
+            Sources/EeveeSpotify/Shared/Models/VersionHookTarget.swift \
+            Tests/VersionHookTarget/main.swift \
+            -o "$OUT_DIR/version-hook-target-tests"
+          "$OUT_DIR/version-hook-target-tests"
+          swiftc \
+            Tests/CustomTabsActivation/main.swift \
+            -o "$OUT_DIR/custom-tabs-activation-tests"
+          "$OUT_DIR/custom-tabs-activation-tests"
+          swiftc \
+            Tests/HookSourceAudit/main.swift \
+            -o "$OUT_DIR/hook-source-audit-tests"
+          "$OUT_DIR/hook-source-audit-tests"
+          swiftc \
+            Sources/EeveeSpotify/Lyrics/Models/KaraokeLyricsDto.swift \
+            Tests/KaraokeWordBoundaries/main.swift \
+            -o "$OUT_DIR/karaoke-word-boundaries-tests"
+          "$OUT_DIR/karaoke-word-boundaries-tests"
+          swiftc \
+            Sources/EeveeSpotify/Lyrics/Models/TTML/TTMLWordParser.swift \
+            Sources/EeveeSpotify/Lyrics/Models/TTML/NeteaseYrcParser.swift \
+            Tests/TTMLWordParser/main.swift \
+            -o "$OUT_DIR/ttml-word-parser-tests"
+          "$OUT_DIR/ttml-word-parser-tests"
+          python3 Tests/ResolveConfigurationSnapshot/test.py
+
+      - name: Build .deb
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          SCHEME="${{ inputs.scheme }}"
+          if [ "$SCHEME" = "rootful" ]; then SCHEME=""; fi
+          make clean THEOS_PACKAGE_SCHEME="$SCHEME" || true
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME="$SCHEME"
+          ls -la packages
+
+      - name: Stage artifact
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          mkdir -p Outputs/DEBS
+          DEB_PATH="$(ls -t packages/*.deb | head -n 1)"
+          [ -n "$DEB_PATH" ] || { echo "No .deb produced" >&2; exit 1; }
+          if [ "${{ inputs.scheme }}" = "roothide" ]; then
+            OUT_NAME="$(basename "$DEB_PATH" .deb)-roothide.deb"
+          else
+            OUT_NAME="$(basename "$DEB_PATH")"
+          fi
+          cp -f "$DEB_PATH" "Outputs/DEBS/$OUT_NAME"
+
+      - name: Validate package metadata and layout
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          DEB_PATH="$(find Outputs/DEBS -name '*.deb' -type f | head -n 1)"
+          dpkg-deb --info "$DEB_PATH"
+          dpkg-deb --contents "$DEB_PATH"
+          EXTRACT_DIR="${TMPDIR:-/tmp}/eevee-deb-${{ inputs.scheme }}"
+          dpkg-deb -x "$DEB_PATH" "$EXTRACT_DIR"
+          DYLIB_PATH="$(find "$EXTRACT_DIR" -name 'EeveeSpotify.dylib' -type f | head -n 1)"
+          [ -n "$DYLIB_PATH" ] || { echo "EeveeSpotify.dylib missing" >&2; exit 1; }
+          find "$EXTRACT_DIR" -name 'KaraokeBackgroundShader.metallib' | grep -q . || {
+            echo "KaraokeBackgroundShader.metallib missing from the deb" >&2
+            exit 1
+          }
+          for marker in \
+            AdsSponsoredContextServiceImpl \
+            AdsSponsoredContextNPBAttachmentServiceImpl \
+            AdsSponsoredPlaylistHeaderServiceImpl \
+            SelfLoadingUpsellBannerUIView \
+            ReferralsUpsellCardElementServiceImpl \
+            DownloadUpsellService \
+            FreeHostedJamsUpsellServiceImpl \
+            FreeUserSkipUpsellPageService \
+            FreeUserShuffleUpsellSheetPageService \
+            premium_gated_start_jam_buttons_enabled \
+            playlist_downloading_popup \
+            downloadToggledWithCurrentAvailability:addAction:removeAction:pageIdentifier:pageURI:interactionID:; do
+            strings "$DYLIB_PATH" | grep -Fq "$marker" || {
+              echo "Compiled banner blocker marker missing: $marker" >&2
+              exit 1
+            }
+          done
+          # The tweak loader skips a dylib whose dependencies cannot be found, silently: fail the build instead.
+          python3 Tools/check-deb.py "$DEB_PATH"
+          if [ "${{ inputs.scheme }}" = "roothide" ]; then
+            [ "$(dpkg-deb -f "$DEB_PATH" Architecture)" = "iphoneos-arm64e" ]
+          fi
+          if [ "${{ inputs.scheme }}" = "rootful" ]; then
+            [ "$(dpkg-deb -f "$DEB_PATH" Architecture)" = "iphoneos-arm" ]
+          fi
+    artifacts:
+      - Outputs/DEBS/*.deb
+
+  build-ipa:
+    name: Build patched IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    inputs:
+      ipa_url:
+        description: Direct download URL of a decrypted Spotify IPA (must be a file link, not a webpage)
+        type: string
+    environment:
+      xcode: 26.3
+      vars:
+        SWIFTPROTOBUF_VERSION: "1.29.0"
+    scripts:
+      - name: Validate vanilla IPA
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          CI_TMP="$CM_BUILD_DIR/.ci-tmp"
+          mkdir -p "$CI_TMP"
+          echo "CI_TMP=$CI_TMP" >> "$CM_ENV"
+          IPA_URL='${{ inputs.ipa_url }}'
+          [ -n "$IPA_URL" ] || { echo "ipa_url input is empty" >&2; exit 1; }
+          # -q: the normal output shows the final address after a redirect.
+          wget -q "$IPA_URL" -O "$CM_BUILD_DIR/spotify.ipa" \
+              || { echo "Could not download the IPA. Check that the link still works." >&2; exit 1; }
+          file_type=$(file --mime-type -b "$CM_BUILD_DIR/spotify.ipa")
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "Not a valid IPA: $file_type" >&2; exit 1
+          fi
+
+      - name: Install build tools
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          brew install make dpkg ldid wget
+          echo "PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> "$CM_ENV"
+          python3 -m pip install --upgrade --break-system-packages \
+              git+https://github.com/asdfzxcvbn/pyzule-rw.git
+          ARCH=$(uname -m); [ "$ARCH" = "x86_64" ] && SUFFIX=macos-amd64 || SUFFIX=macos-arm64
+          sudo curl -fsSL "https://github.com/asdfzxcvbn/ipapatch/releases/latest/download/ipapatch.${SUFFIX}" \
+              -o /usr/local/bin/ipapatch
+          sudo chmod +x /usr/local/bin/ipapatch
+          ipapatch --help >/dev/null
+
+      - name: Setup Theos
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          git clone --recursive https://github.com/theos/theos.git "$CM_BUILD_DIR/theos"
+          echo "THEOS=$CM_BUILD_DIR/theos" >> "$CM_ENV"
+
+      - name: Install Metal toolchain (karaoke shader compiler)
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build EeveeSwiftProtobuf.framework from source
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          chmod +x Tools/SwiftProtobufBuild/build-eeveeswiftprotobuf.sh
+          Tools/SwiftProtobufBuild/build-eeveeswiftprotobuf.sh
+
+      - name: Build .deb (rootless)
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          THEOS_PACKAGE_SCHEME=rootless make package FINALPACKAGE=1
+          DEB_PATH=$(find packages -name "com.eevee.spotify_*.deb" | head -1)
+          [ -n "$DEB_PATH" ] || { echo "deb not produced" >&2; exit 1; }
+          dpkg-deb -R "$DEB_PATH" "$CI_TMP/deb-verify"
+          find "$CI_TMP/deb-verify" -name 'KaraokeBackgroundShader.metallib' | grep -q . \
+            || { echo "KaraokeBackgroundShader.metallib missing from the deb" >&2; exit 1; }
+          python3 Tools/check-deb.py "$DEB_PATH"
+          echo "DEB_PATH=$DEB_PATH"   >> "$CM_ENV"
+          echo "DEB_NAME=$(basename "$DEB_PATH")" >> "$CM_ENV"
+
+      - name: Build zxPluginsInject.dylib
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          chmod +x Tools/build-zxpi.sh
+          Tools/build-zxpi.sh
+
+      - name: Inject deb + framework into IPA (cyan)
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          mkdir -p Outputs/IPAS
+          DEB_EXTRACT="$CI_TMP/deb-extract"; mkdir -p "$DEB_EXTRACT"
+          dpkg-deb -R "$DEB_PATH" "$DEB_EXTRACT"
+          DYLIB_SRC=$(find "$DEB_EXTRACT" -name 'EeveeSpotify.dylib' | head -1)
+          BUNDLE_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSpotify.bundle' | head -1)
+          FRAMEWORK_SRC=$(find "$DEB_EXTRACT" -type d -name 'EeveeSwiftProtobuf.framework' | head -1)
+          SPOT_VERSION=$(unzip -p "$CM_BUILD_DIR/spotify.ipa" 'Payload/Spotify.app/Info.plist' \
+              | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || echo "unknown")
+          EEVEE_VERSION=$(grep -E '^Version:' control | awk '{print $2}')
+          OUT="Outputs/IPAS/EeveeSpotify-${EEVEE_VERSION}-${SPOT_VERSION}.ipa"
+          INJECT=("$DYLIB_SRC")
+          [ -n "$FRAMEWORK_SRC" ] && INJECT+=("$FRAMEWORK_SRC")
+          [ -n "$BUNDLE_SRC" ]    && INJECT+=("$BUNDLE_SRC")
+          # -du strips UISupportedDevices, -w removes the Watch app (it crashes AltServer/AltStore). Native .appex files are removed later.
+          cyan -i "$CM_BUILD_DIR/spotify.ipa" -o "$OUT" \
+               -f "${INJECT[@]}" -c 9 -m 15.0 -duw
+          echo "OUT_IPA=$OUT" >> "$CM_ENV"
+
+      - name: LC-inject zxPluginsInject (ipapatch)
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          ipapatch --input "$OUT_IPA" --inplace --noconfirm \
+                   --dylib packages/zxPluginsInject.dylib
+
+      - name: Add Pixie download manager (targeted or code-shape build)
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          SPOT_VERSION=$(unzip -p "$OUT_IPA" 'Payload/Spotify.app/Info.plist' \
+              | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || echo "unknown")
+          TARGET_PROFILE="NativeDownloads/targets/spotify-$SPOT_VERSION.json"
+          EEVEE_DYLIB=$(find "$CI_TMP/deb-extract" -name 'EeveeSpotify.dylib' | head -1)
+          PIXIE_OUT="$CI_TMP/pixie/$(basename "$OUT_IPA")"
+          mkdir -p "$(dirname "$PIXIE_OUT")"
+          if [ -f "$TARGET_PROFILE" ]; then
+            export PIXIE_TARGET="targets/spotify-$SPOT_VERSION.json"
+            python3 NativeDownloads/tools/port/regenerate_headers.py
+            python3 NativeDownloads/tools/validate_eevee_9192.py
+            python3 NativeDownloads/tools/build_eevee_9192.py "$OUT_IPA" \
+                --eevee-dylib "$EEVEE_DYLIB" --output "$PIXIE_OUT" > "$CI_TMP/pixie-report.json"
+          else
+            echo "No target profile for Spotify $SPOT_VERSION; building Pixie from code shapes only."
+            python3 NativeDownloads/tools/build_eevee_9192.py --generic "$OUT_IPA" \
+                --eevee-dylib "$EEVEE_DYLIB" --output "$PIXIE_OUT" > "$CI_TMP/pixie-report.json"
+          fi
+          # Report what the build installed; a skipped code-shape patch is a warning, not a failure.
+          python3 - "${PIXIE_OUT%.ipa}.build.json" "$SPOT_VERSION" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          for label, key in (("Restriction guard", "native_limits"), ("Key request mode", "key_request_mode"),
+                             ("Offline access default", "offline_access_default"),
+                             ("Offline Backup default", "offline_backup_default")):
+              result = report.get(key) or {}
+              applied = bool(result.get("applied"))
+              state = "installed" if applied else "skipped: " + str(result.get("reason"))
+              print(f"Pixie on Spotify {sys.argv[2]} — {label}: {state}")
+              if not applied and key in ("native_limits", "key_request_mode"):
+                  print(f"warning: {label} not installed on Spotify {sys.argv[2]}: {result.get('reason')}")
+          mode = "code-shape (no target profile; export unavailable)" if report.get("generic") else "targeted profile"
+          print(f"Pixie build mode on Spotify {sys.argv[2]}: {mode}")
+          PY
+          mv -f "$PIXIE_OUT" "$OUT_IPA"
+          unzip -l "$OUT_IPA" | grep SpotifyAudioProbe.dylib \
+              || { echo "SpotifyAudioProbe.dylib missing from IPA" >&2; exit 1; }
+          if [ ! -f "$TARGET_PROFILE" ]; then
+            LYRICS_IPA="$CI_TMP/lyrics-$(basename "$OUT_IPA")"
+            python3 NativeDownloads/tools/package_lyrics_viewer.py "$OUT_IPA" --output "$LYRICS_IPA"
+            mv -f "$LYRICS_IPA" "$OUT_IPA"
+          fi
+
+      - name: Drop stale signature data from every binary (AltServer/AltStore crash on it)
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          # cyan/ipapatch re-sign the executable and the app extensions by appending a new signature, leaving
+          # the previous one as dead bytes that crash AltServer/AltStore.
+          NORMALIZED="$CI_TMP/normalized/$(basename "$OUT_IPA")"
+          mkdir -p "$(dirname "$NORMALIZED")"
+          python3 NativeDownloads/tools/normalize_signature.py "$OUT_IPA" --output "$NORMALIZED"
+          mv -f "$NORMALIZED" "$OUT_IPA"
+
+      - name: Install Pillow
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          python3 -m pip install --break-system-packages pillow
+
+      - name: Fetch OpeninSafariSpotify extension (.appex)
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          EXT_DIR="$CI_TMP/OpenSpotifySafariExtension"
+          rm -rf "$EXT_DIR"
+          git clone --depth 1 https://github.com/BillyCurtis/OpenSpotifySafariExtension.git "$EXT_DIR"
+          [ -e "$EXT_DIR/OpenSpotifySafariExtension.appex" ] || { echo "appex not found" >&2; exit 1; }
+          echo "OPENSPOTIFY_APPEX=$EXT_DIR/OpenSpotifySafariExtension.appex" >> "$CM_ENV"
+
+      - name: Strip the Watch app (it breaks sideloading), keep the other extensions, add the Safari extension
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          python3 Tools/ipa-edit.py "$OUT_IPA" --strip-watch --add-appex "$OPENSPOTIFY_APPEX"
+
+      - name: Stage alternate app icons
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          python3 Tools/alt-icons.py "$OUT_IPA"
+
+      - name: Verify IPA is safe for AltServer / AltStore
+        script: |
+          #!/usr/bin/env bash
+          set -eo pipefail
+          python3 Tools/check-ipa-altsafe.py "$OUT_IPA"
+    artifacts:
+      - Outputs/IPAS/*.ipa
+      - packages/com.eevee.spotify_*.deb
