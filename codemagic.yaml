@@ -185,8 +185,9 @@ workflows:
     max_build_duration: 120
     inputs:
       ipa_url:
-        description: Direct download URL of a decrypted Spotify IPA (must be a file link, not a webpage)
+        description: Direct download URL of a decrypted Spotify IPA (must be a file link, not a webpage). Leave empty to build only the .deb.
         type: string
+        default: ""
     environment:
       xcode: 26.3
       vars:
@@ -199,8 +200,16 @@ workflows:
           CI_TMP="$CM_BUILD_DIR/.ci-tmp"
           mkdir -p "$CI_TMP"
           echo "CI_TMP=$CI_TMP" >> "$CM_ENV"
-          IPA_URL='${{ inputs.ipa_url }}'
-          [ -n "$IPA_URL" ] || { echo "ipa_url input is empty" >&2; exit 1; }
+          # The link comes from the build input; an IPA_URL environment variable (app or team settings) is used
+          # when the input is left empty.
+          IPA_URL_FROM_INPUT='${{ inputs.ipa_url }}'
+          IPA_URL="${IPA_URL_FROM_INPUT:-${IPA_URL:-}}"
+          echo "IPA_URL=$IPA_URL" >> "$CM_ENV"
+          if [ -z "$IPA_URL" ]; then
+            echo "ipa_url is empty: enter the link to a decrypted Spotify IPA when starting the build, or set IPA_URL in the Codemagic app environment variables."
+            echo "Skipping the IPA steps; only the rootless .deb will be built."
+            exit 0
+          fi
           # -q: the normal output shows the final address after a redirect.
           wget -q "$IPA_URL" -O "$CM_BUILD_DIR/spotify.ipa" \
               || { echo "Could not download the IPA. Check that the link still works." >&2; exit 1; }
@@ -268,6 +277,7 @@ workflows:
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
+          if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           mkdir -p Outputs/IPAS
           DEB_EXTRACT="$CI_TMP/deb-extract"; mkdir -p "$DEB_EXTRACT"
           dpkg-deb -R "$DEB_PATH" "$DEB_EXTRACT"
@@ -290,6 +300,7 @@ workflows:
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
+          if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           ipapatch --input "$OUT_IPA" --inplace --noconfirm \
                    --dylib packages/zxPluginsInject.dylib
 
@@ -297,6 +308,7 @@ workflows:
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
+          if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           SPOT_VERSION=$(unzip -p "$OUT_IPA" 'Payload/Spotify.app/Info.plist' \
               | plutil -extract CFBundleShortVersionString raw - 2>/dev/null || echo "unknown")
           TARGET_PROFILE="NativeDownloads/targets/spotify-$SPOT_VERSION.json"
@@ -343,6 +355,7 @@ workflows:
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
+          if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           # cyan/ipapatch re-sign the executable and the app extensions by appending a new signature, leaving
           # the previous one as dead bytes that crash AltServer/AltStore.
           NORMALIZED="$CI_TMP/normalized/$(basename "$OUT_IPA")"
@@ -354,12 +367,14 @@ workflows:
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
+          if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           python3 -m pip install --break-system-packages pillow
 
       - name: Fetch OpeninSafariSpotify extension (.appex)
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
+          if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           EXT_DIR="$CI_TMP/OpenSpotifySafariExtension"
           rm -rf "$EXT_DIR"
           git clone --depth 1 https://github.com/BillyCurtis/OpenSpotifySafariExtension.git "$EXT_DIR"
@@ -370,18 +385,21 @@ workflows:
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
+          if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           python3 Tools/ipa-edit.py "$OUT_IPA" --strip-watch --add-appex "$OPENSPOTIFY_APPEX"
 
       - name: Stage alternate app icons
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
+          if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           python3 Tools/alt-icons.py "$OUT_IPA"
 
       - name: Verify IPA is safe for AltServer / AltStore
         script: |
           #!/usr/bin/env bash
           set -eo pipefail
+          if [ -z "${IPA_URL:-}" ]; then echo "ipa_url is empty - skipping the IPA build"; exit 0; fi
           python3 Tools/check-ipa-altsafe.py "$OUT_IPA"
     artifacts:
       - Outputs/IPAS/*.ipa
